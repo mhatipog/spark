@@ -1,0 +1,148 @@
+name: QueryProof - historical Arrow page-selection probe
+on:
+  push:
+    branches: [research/queryproof-page-archaeology-20261128]
+    paths: [.github/workflows/queryproof-page-archaeology.yml]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [pyarrow, duckdb, datafusion, spark]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/queryproof_interface
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-java@v4
+        if: matrix.engine == 'spark'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install pinned dependencies
+        env:
+          ENGINE: ${{ matrix.engine }}
+        run: |
+          python -m pip install pyarrow==26.0.0 thriftpy2==0.7.1
+          case "$ENGINE" in
+            duckdb) python -m pip install duckdb==2.0.0 ;;
+            datafusion) python -m pip install datafusion==55.0.0 ;;
+            spark) python -m pip install pyspark==4.2.1 ;;
+          esac
+      - name: Differential scan probe
+        env:
+          ENGINE: ${{ matrix.engine }}
+          SPARK_LOCAL_IP: 127.0.0.1
+          PYTHONPATH: tools/queryproof_interface
+        run: |
+          python -u - <<'PY'
+          import json, os, random, struct, tempfile, time
+          from pathlib import Path
+          import pyarrow as pa
+          import pyarrow.parquet as pq
+          import pyarrow.dataset as ds
+          from parquet_audit import PT, read_struct
+
+          engine = os.environ["ENGINE"]
+          print("VERSION", engine, pa.__version__)
+          if engine == "duckdb":
+              import duckdb
+              print("ENGINE_VERSION", duckdb.__version__)
+          elif engine == "datafusion":
+              import datafusion as df
+              print("ENGINE_VERSION", df.__version__)
+          elif engine == "spark":
+              from pyspark.sql import SparkSession
+              sp = SparkSession.builder.master("local[2]").config("spark.ui.enabled","false").config("spark.sql.shuffle.partitions","2").getOrCreate()
+              sp.sparkContext.setLogLevel("ERROR")
+              print("ENGINE_VERSION", sp.version)
+
+          def read(engine, path, mode, sql, expr):
+              if engine == "pyarrow":
+                  table = pq.read_table(path) if mode == "full" else ds.dataset(path,format="parquet").to_table(filter=expr,columns=["rid","payload","q"])
+                  if mode == "full":
+                      import pyarrow.compute as pc
+                      table = ds.dataset(table).to_table(filter=expr,columns=["rid","payload","q"])
+                  return list(zip(*(table[c].to_pylist() for c in ["rid","payload","q"])))
+              if engine == "duckdb":
+                  con = duckdb.connect()
+                  try:
+                      if mode == "off":
+                          con.execute("SET disabled_optimizers='filter_pushdown,statistics_propagation'")
+                      con.read_parquet(str(path)).create_view("t")
+                      return con.execute(sql).fetchall()
+                  finally: con.close()
+              if engine == "datafusion":
+                  opts = {"datafusion.execution.target_partitions":"2","datafusion.execution.parquet.enable_page_index":str(mode=="page_on").lower(),"datafusion.execution.parquet.pushdown_filters":str(mode=="page_on").lower()}
+                  if mode == "off": opts.update({"datafusion.execution.parquet.pruning":"false","datafusion.execution.collect_statistics":"false","datafusion.execution.parquet.bloom_filter_on_read":"false"})
+                  ctx = df.SessionContext(df.SessionConfig(opts))
+                  ctx.register_parquet("t",str(path))
+                  t = ctx.sql(sql).to_arrow_table()
+                  return list(zip(*(t[c].to_pylist() for c in ["rid","payload","q"])))
+              sp.conf.set("spark.sql.parquet.filterPushdown",str(mode!="off").lower())
+              sp.conf.set("spark.sql.parquet.enableVectorizedReader",str(mode!="record").lower())
+              sp.conf.set("spark.sql.parquet.recordLevelFilter.enabled",str(mode=="record").lower())
+              sp.read.parquet(str(path)).createOrReplaceTempView("t")
+              return [tuple(x) for x in sp.sql(sql).collect()]
+
+          modes = {"pyarrow":["full","filter"],"duckdb":["off","on"],"datafusion":["off","page_off","page_on"],"spark":["off","on","record"]}[engine]
+          n=4099
+          rng=random.Random(39393)
+          queries=[
+              ("p = 1023",ds.field("p")==1023,lambda p,q:p==1023),
+              ("p >= 1000 AND p < 1020",(ds.field("p")>=1000)&(ds.field("p")<1020),lambda p,q:p is not None and 1000<=p<1020),
+              ("p IS NULL",ds.field("p").is_null(),lambda p,q:p is None),
+              ("p >= 4000 OR q = 7",(ds.field("p")>=4000)|(ds.field("q")==7),lambda p,q:(p is not None and p>=4000) or q==7),
+              ("p >= 1000 AND q = 7",(ds.field("p")>=1000)&(ds.field("q")==7),lambda p,q:p is not None and p>=1000 and q==7),
+              ("p = 4098",ds.field("p")==4098,lambda p,q:p==4098),
+          ]
+          failures=[]; count=0; mismatched_layouts=0
+          with tempfile.TemporaryDirectory() as tmp:
+              for layout in ("sorted","shuffled"):
+                  perm=list(range(n))
+                  if layout=="shuffled": rng.shuffle(perm)
+                  rows=[(i,None if v%127==0 else v, None if i%29==0 else (i*13)%31, None if i%17==0 else str(i)+":"+("x"*(1+(i*997)%801))) for i,v in enumerate(perm)]
+                  table=pa.table(dict(zip(("rid","p","q","payload"),zip(*rows))))
+                  for index in (True,False):
+                      for version in ("1.0","2.0"):
+                          name=f"{layout}-{index}-{version}"
+                          path=Path(tmp)/f"{name}.parquet"
+                          pq.write_table(table,path,row_group_size=2048,data_page_size=4096,write_batch_size=32,use_dictionary=False,compression="NONE",data_page_version=version,write_page_index=index)
+                          raw=path.read_bytes()
+                          footer,_=read_struct(PT.FileMetaData,raw,len(raw)-8-struct.unpack("<I",raw[-8:-4])[0])
+                          starts=[]
+                          for rg in footer.row_groups:
+                              cols={}
+                              for c in rg.columns:
+                                  if c.offset_index_offset is not None and c.offset_index_length:
+                                      oi,_=read_struct(PT.OffsetIndex,raw,c.offset_index_offset)
+                                      cols[".".join(c.meta_data.path_in_schema)]=[x.first_row_index for x in oi.page_locations]
+                              starts.append(cols)
+                          unequal=any(len({tuple(x) for x in g.values()})>1 for g in starts)
+                          mismatched_layouts+=int(unequal)
+                          print("LAYOUT",name,"bytes",len(raw),"page_counts",[{k:len(v) for k,v in g.items()} for g in starts],"unequal",unequal)
+                          if index and not unequal: failures.append({"layout":name,"error":"expected different page boundaries"})
+                          for pred,expr,oracle in queries:
+                              expected=sorted((i,payload,q) for i,p,q,payload in rows if oracle(p,q))
+                              sql="SELECT rid,payload,q FROM t WHERE "+pred
+                              for mode in modes:
+                                  count+=1
+                                  try:
+                                      start=time.perf_counter()
+                                      result=sorted(read(engine,path,mode,sql,expr))
+                                      if result!=expected:
+                                          e=set(expected); a=set(result)
+                                          failures.append(dict(layout=name,pred=pred,mode=mode,expected=len(expected),actual=len(result),missing_ids=sorted(x[0] for x in e-a)[:12],extra_ids=sorted(x[0] for x in a-e)[:12]))
+                                      print("CASE",name,mode,pred,len(result),round(time.perf_counter()-start,4))
+                                  except Exception as exc:
+                                      failures.append(dict(layout=name,pred=pred,mode=mode,error=str(exc)[:500]))
+          print("RESULT",json.dumps(dict(engine=engine,cases=count,mismatched_layouts=mismatched_layouts,failures=failures)))
+          if engine=="spark": sp.stop()
+          assert count==8*len(queries)*len(modes) and mismatched_layouts==4 and not failures
+          PY
